@@ -148,6 +148,10 @@ abstract class _BaseImageUpload<T, K extends Object> {
   final List<_UploadRecord> _records = [];
   bool _isDisposed = false;
 
+  //* Counts cancels and the dispose. A run that sees another number after an
+  //* await was stopped meanwhile, also when no record existed yet.
+  int _stops = 0;
+
   //* Blobs handed to an eager submit's onComplete before its document is
   //* written; deleted if onComplete throws first.
   List<UploadedImage> _handedOver = const [];
@@ -218,12 +222,15 @@ abstract class _BaseImageUpload<T, K extends Object> {
     }
   }
 
-  Future<_UploadRecord> _createUploadRecord(XFile file, K type) async {
+  /// Null when the run was stopped while the metadata was being removed.
+  Future<_UploadRecord?> _createUploadRecord(XFile file, K type) async {
+    final stops = _stops;
     //* Strip EXIF/GPS before upload. Privacy-critical for camera shots: the
     //* `image_picker`/`image_cropper` chain preserves EXIF on some platforms.
     //* Returns scrubbed bytes (re-encoded without EXIF) + the matching MIME
     //* type, or null to signal "couldn't decode — upload the original."
     final scrubbed = await _deps.scrub(file);
+    if (stops != _stops) return null;
     if (scrubbed == null && _config.onUndecodable == UndecodableImage.refuse) {
       throw UndecodableImageException(file.path);
     }
@@ -262,6 +269,7 @@ abstract class _BaseImageUpload<T, K extends Object> {
       }
     } else if (kIsWeb) {
       final bytes = await file.readAsBytes();
+      if (stops != _stops) return null;
       task = _deps.transport.putData(fullPath, bytes, contentType: file.mimeType ?? 'image/jpeg');
     } else {
       task = _deps.transport.putFile(fullPath, file.path);
@@ -484,10 +492,14 @@ abstract class _BaseImageUpload<T, K extends Object> {
   /// reference.
   void cancelUpload() {
     if (_isDisposed) return;
+    _stops++;
 
     //* Nothing in flight and nothing uploaded — avoid flashing a canceled
     //* upload state (reset() after a successful save lands here).
-    if (_records.isEmpty) return;
+    if (_records.isEmpty) {
+      if (_uploadState.value is UploadTaskStateRunning) setCanceled();
+      return;
+    }
 
     _cancelAndDeleteOrphans();
 
@@ -533,6 +545,7 @@ abstract class _BaseImageUpload<T, K extends Object> {
 
   void disposeUploadState() {
     if (_isDisposed) return;
+    _stops++;
 
     _cancelStallWatchdog();
     cleanup();
@@ -581,6 +594,7 @@ class SingleImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
 
     try {
       final record = await _createUploadRecord(currentImageFile, type);
+      if (record == null) return;
 
       final completer = _beginBatch();
       void completeIfPending() => _settleBatch();
@@ -613,7 +627,9 @@ class SingleImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
                 completeAndCleanup();
               } catch (error, stack) {
                 _saveError = (error, stack);
-                if (error is! ImageRejectedException) _deps.onError('SingleImageUpload: onComplete failed', error, stack);
+                if (error is! ImageRejectedException) {
+                  _deps.onError('SingleImageUpload: onComplete failed', error, stack);
+                }
                 failAndCleanup(error);
               } finally {
                 completeIfPending();
@@ -706,9 +722,7 @@ class MultiImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
   Future<UploadedImage?> _startEagerUpload(XFile file, K type) async {
     try {
       final record = await _createUploadRecord(file, type);
-      if (isDisposed) {
-        return null;
-      }
+      if (record == null) return null;
       _eagerRecords[file.path] = record;
 
       final taskSnapshot = await record.task.done;
@@ -765,14 +779,17 @@ class MultiImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
 
     setRunning(0);
     _handedOver = const [];
+    final stops = _stops;
 
     try {
       final results = <UploadedImage>[];
       for (final file in data) {
         var image = await (_eagerUploads[file.path] ?? Future<UploadedImage?>.value());
+        if (stops != _stops) return;
         //* Never started (added through the non-eager path) or failed: one
         //* synchronous retry before giving up.
         image ??= await _startEagerUpload(file, type);
+        if (stops != _stops) return;
         if (image == null) {
           final unreadable = _unreadable[file.path];
           if (unreadable != null) throw unreadable;
@@ -782,8 +799,6 @@ class MultiImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
       }
 
       final records = [for (final file in data) ?_eagerRecords[file.path]];
-      //* Fewer records than picks = cancelled meanwhile: nothing left to check.
-      if (_verdicts != null && records.length != data.length) return;
       if (!await _passCheck(records)) return;
 
       setComplete();
@@ -859,7 +874,10 @@ class MultiImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
       //* Prep (EXIF scrub) + upload start for all images CONCURRENTLY — the
       //* previous per-index await fully scrubbed image 1 before even starting
       //* image 2's prep, staggering the Storage transfers.
-      final records = await Future.wait(data.map((file) => _createUploadRecord(file, type)));
+      final stops = _stops;
+      final created = await Future.wait(data.map((file) => _createUploadRecord(file, type)));
+      if (stops != _stops) return;
+      final records = created.nonNulls.toList();
 
       for (int index = 0; index < records.length; index++) {
         final record = records[index];
@@ -912,7 +930,9 @@ class MultiImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
                   }
                 } catch (error, stack) {
                   _saveError = (error, stack);
-                  if (error is! ImageRejectedException) _deps.onError('MultiImageUpload: onComplete failed', error, stack);
+                  if (error is! ImageRejectedException) {
+                    _deps.onError('MultiImageUpload: onComplete failed', error, stack);
+                  }
                   failAndCleanup(error);
                   completeIfPending();
                 }

@@ -82,7 +82,7 @@ Things the app must take care of:
 - **Clients may read their own verdicts, never write them.**
 - **Check the url too.** When a document holds both a path and a url, use `urlMatchesPath`, or one image gets checked and another shown.
 - `screenImage` throws when the check itself failed. Let the function retry, or mark the photo for review. Never treat it as clean.
-- The small copy is not checked by the example above. A modified client could put another image there.
+- The example skips every name ending in `_thumb`, so a modified client can store an unchecked image under such a name. Refuse documents whose main photo has a path ending in `_thumb`. To cover the small copy too, check it as well; that doubles the Vision cost.
 
 Only `VERY_LIKELY` adult or violent images are refused. `racy` is ignored: it hits swimwear and sports photos. Cost: one Vision unit per attempt; the Functions emulator calls nothing. Vision runs in the EU unless `location: "us"`.
 

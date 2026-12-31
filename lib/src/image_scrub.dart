@@ -89,7 +89,7 @@ List<Uint8List>? scrubToJpegBytes(Uint8List bytes) {
 ///
 /// Returns the re-encoded JPEG with its thumbnail and colour, or null when the
 /// image cannot be decoded (a corrupt file, HEIC): what happens then is
-/// `ImageUploadConfig.onUndecodable`. [onError] hears why.
+/// `ImageUploadConfig.onUndecodable`. [onError] hears of anything unexpected.
 //*
 //* Always JPEG: every upload here is a photo, which needs no alpha; PNG would
 //* be 10-20x the bytes.
