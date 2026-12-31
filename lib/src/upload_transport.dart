@@ -50,8 +50,12 @@ class FirebaseImageUploadTransport implements ImageUploadTransport {
 
   @override
   UploadHandle putData(String fullPath, Uint8List bytes, {required String contentType}) => _FirebaseUploadHandle(
-    //* Every path is a fresh uuid and never rewritten, so caches may keep it for good.
-    _ref(fullPath).putData(bytes, SettableMetadata(contentType: contentType, cacheControl: 'public, max-age=31536000, immutable')),
+    //* Every path is a fresh uuid and never rewritten, so a device may keep it
+    //* for good. Private: a shared cache would still serve a deleted photo.
+    _ref(fullPath).putData(
+      bytes,
+      SettableMetadata(contentType: contentType, cacheControl: 'private, max-age=31536000, immutable'),
+    ),
   );
 
   @override

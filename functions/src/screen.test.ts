@@ -19,11 +19,15 @@ describe("verdictOf", () => {
     expect(verdictOf({ adult: "VERY_LIKELY" })).toBe("ADULT");
     expect(verdictOf({ violence: "VERY_LIKELY" })).toBe("VIOLENCE");
     expect(verdictOf({ adult: "LIKELY", violence: "LIKELY" })).toBeNull();
-    expect(verdictOf({ racy: "VERY_LIKELY" })).toBeNull();
+    expect(verdictOf({ adult: "UNLIKELY", violence: "UNLIKELY", racy: "VERY_LIKELY" })).toBeNull();
   });
 
   test("no answer is a failure, never a pass", () => {
     expect(() => verdictOf(undefined)).toThrow();
+    expect(() => verdictOf({})).toThrow();
+    expect(() => verdictOf({ adult: "UNKNOWN", violence: "UNKNOWN" })).toThrow();
+    expect(() => verdictOf({ adult: "UNLIKELY" })).toThrow();
+    expect(verdictOf({ adult: "UNKNOWN", violence: "VERY_LIKELY" })).toBe("VIOLENCE");
   });
 });
 

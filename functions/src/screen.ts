@@ -26,12 +26,16 @@ export type ScreenOptions = {
 const kInvalidArgument = 3;
 
 /// Only a very likely adult or violent image is refused; "racy" would hit
-/// swimwear and shirtless sports photos. No answer throws: that is a failed
+/// swimwear and shirtless sports photos. No answer, or UNKNOWN, throws: that is a failed
 /// check, not a clean image. Pure.
 export function verdictOf(annotation: SafeSearch | undefined): "ADULT" | "VIOLENCE" | null {
-  if (!annotation) throw new Error("SafeSearch gave no verdict");
-  if (annotation.adult === "VERY_LIKELY") return "ADULT";
-  return annotation.violence === "VERY_LIKELY" ? "VIOLENCE" : null;
+  const { adult, violence } = annotation ?? {};
+  if (adult === "VERY_LIKELY") return "ADULT";
+  if (violence === "VERY_LIKELY") return "VIOLENCE";
+  if ([adult, violence].some((likelihood) => !likelihood || likelihood === "UNKNOWN")) {
+    throw new Error("SafeSearch gave no verdict");
+  }
+  return null;
 }
 
 /// Checks one image in Cloud Storage (`gs://…`). A file Vision cannot read is
