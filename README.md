@@ -12,13 +12,13 @@ The kit has no texts, no collections and no user model. What a refusal means is 
 ```yaml
 dependencies:
   safe_image_kit:
-    git: { url: https://github.com/<owner>/safe_image_kit.git, ref: v0.1.0 }
+    git: { url: https://github.com/arnoutvandervorst/safe_image_kit.git, ref: v0.1.0 }
 ```
 
 npm cannot install a folder of a git repository, so each release carries the packed backend:
 
 ```json
-"safe-image-kit": "https://github.com/<owner>/safe_image_kit/releases/download/v0.1.0/safe-image-kit-0.1.0.tgz"
+"safe-image-kit": "https://github.com/arnoutvandervorst/safe_image_kit/releases/download/v0.1.0/safe-image-kit-0.1.0.tgz"
 ```
 
 Cropping on Android needs this activity in the app's `AndroidManifest.xml`; without it the crop screen crashes the app:
