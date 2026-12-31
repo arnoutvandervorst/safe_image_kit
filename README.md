@@ -61,6 +61,8 @@ try {
 
 `upload.uploadTaskState` is a signal: ready, running, paused, stalled, checking, complete, canceled, rejected, error.
 
+When the user leaves without saving, call `cancelUpload()` before `dispose()`: only a cancel deletes files that were already uploaded.
+
 Photos go to `images/{type}/{uid}/{name}` (change with `ImageUploadConfig.path`), with a small copy at `…_thumb`. A photo that cannot be decoded is refused, because its location could not be removed; `UndecodableImage.uploadOriginal` uploads it anyway.
 
 ## The verdict
