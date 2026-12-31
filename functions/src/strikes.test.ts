@@ -18,3 +18,12 @@ test("a refusal older than the window is dropped", () => {
   });
   expect(countStrikes([daysAgo(30), daysAgo(1)], now, rule)).toMatchObject({ count: 3, reached: true });
 });
+
+test("with the date of the last report: at most one report per window", () => {
+  const history = [daysAgo(29), daysAgo(28)];
+  expect(countStrikes(history, now, rule).reached).toBe(true);
+  expect(countStrikes(history, now, rule, daysAgo(28)).reached).toBe(false);
+  expect(countStrikes(history, now, rule, daysAgo(31)).reached).toBe(true);
+  expect(countStrikes([daysAgo(29), daysAgo(2), daysAgo(1)], now, rule, daysAgo(31)).reached).toBe(true);
+  expect(countStrikes([daysAgo(1)], now, rule, daysAgo(31)).reached).toBe(false);
+});

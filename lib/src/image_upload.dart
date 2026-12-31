@@ -79,6 +79,13 @@ class _UploadRecord {
   final String dominantColorHex;
 
   UploadedImage? uploaded;
+
+  //* 0..1, for the bar over several uploads.
+  double fraction = 0;
+
+  //* Given up: cancelled, and deleted if it landed anyway.
+  bool discarded = false;
+
   _UploadRecord({
     required this.task,
     required this.fullPath,
@@ -154,23 +161,17 @@ abstract class _BaseImageUpload<T, K extends Object> {
 
   //* Blobs handed to an eager submit's onComplete before its document is
   //* written; deleted if onComplete throws first.
-  List<UploadedImage> _handedOver = const [];
+  List<_UploadRecord> _handedOver = const [];
+
+  //* The latest start. A run that is still saving when the next one starts
+  //* must not touch that one's bookkeeping.
+  Object _run = Object();
 
   //* The awaited batch (`startUploadTask`). Settled by the terminal snapshot
   //* in the happy path — and by [cleanup] otherwise: cancelUpload() and
   //* dispose() cancel the subscriptions BEFORE the transport's `canceled`
   //* event is delivered, so without this the caller's await hung forever.
   Completer<void>? _batch;
-
-  Completer<void> _beginBatch() {
-    _saveError = null;
-    return _batch = Completer<void>();
-  }
-
-  //* What the caller's own save threw after the upload landed (a rules
-  //* denial, a refused write): rethrown as it is. It used to surface as
-  //* "Image upload failed", which sent the search to the wrong place.
-  (Object, StackTrace)? _saveError;
 
   void _settleBatch() {
     final batch = _batch;
@@ -313,28 +314,65 @@ abstract class _BaseImageUpload<T, K extends Object> {
     );
   }
 
+  bool _active(List<_UploadRecord> records) => !_isDisposed && records.every(_records.contains);
+
   /// Waits for the safety check on every one of [records] (in picker order).
   /// True = go on and save. False = stopped meanwhile (cancelled, disposed):
   /// save nothing. Throws [ImageRejectedException] for the first refused one.
   Future<bool> _passCheck(List<_UploadRecord> records) async {
     final verdicts = _verdicts;
-    if (verdicts == null) return true;
-    if (!_isDisposed && records.every(_records.contains)) {
+    if (_active(records)) {
+      if (verdicts == null) return true;
       _uploadState.value = const UploadTaskStateChecking();
       final answers = await Future.wait([for (final r in records) _verdictFor(verdicts, r.fullPath)]);
-      if (!answers.contains(null)) {
+      if (_active(records) && !answers.contains(null)) {
         for (final (index, answer) in answers.indexed) {
           if (answer is ImageRejected) throw ImageRejectedException(answer.reason, index: index);
         }
         return true;
       }
     }
-    //* A cancel or dispose just before the url was known deleted nothing.
-    for (final record in records) {
-      final uploaded = record.uploaded;
-      if (uploaded != null) unawaited(_deleteBlobs(uploaded));
-    }
+    records.forEach(_discard);
     return false;
+  }
+
+  /// Lets the app save [records]. From here on its document owns the files: a
+  /// cancel or close meanwhile deletes nothing. When [save] throws there is no
+  /// document, unless it called [keepUploaded], and the files go.
+  Future<void> _handOver(Object run, List<_UploadRecord> records, Future<void> Function() save) async {
+    setComplete();
+    _records.removeWhere(records.contains);
+    _handedOver = records;
+    try {
+      await save();
+    } catch (_) {
+      if (identical(_handedOver, records)) records.forEach(_discard);
+      rethrow;
+    } finally {
+      if (identical(_handedOver, records)) _handedOver = const [];
+    }
+    if (identical(run, _run)) completeAndCleanup();
+  }
+
+  /// Gives up on one upload: stops it, and deletes what landed, also when it
+  /// lands despite the cancel.
+  void _discard(_UploadRecord record) {
+    if (record.discarded) return;
+    record.discarded = true;
+    _records.remove(record);
+    for (final (task, path) in [(record.task, record.fullPath), (record.thumbTask, record.thumbFullPath)]) {
+      if (task == null) continue;
+      if (record.uploaded != null) {
+        unawaited(_deps.transport.delete(path));
+        continue;
+      }
+      task.cancel();
+      unawaited(
+        task.done.then((snapshot) async {
+          if (snapshot.phase == UploadPhase.success) await _deps.transport.delete(path);
+        }, onError: (Object _) {}),
+      );
+    }
   }
 
   Future<ImageVerdict?> _verdictFor(VerdictSource verdicts, String fullPath) async {
@@ -372,7 +410,7 @@ abstract class _BaseImageUpload<T, K extends Object> {
     return taskSnapshot.bytesTransferred / taskSnapshot.totalBytes;
   }
 
-  double overallProgress(UploadSnapshot taskSnapshot, {required int completedUploads, required int totalUploads}) {
+  double overallProgress(UploadSnapshot taskSnapshot, {required num completedUploads, required int totalUploads}) {
     if (totalUploads <= 0) {
       return 0;
     }
@@ -382,7 +420,7 @@ abstract class _BaseImageUpload<T, K extends Object> {
 
   void applyProgressFromSnapshot(
     UploadSnapshot taskSnapshot, {
-    required int completedUploads,
+    required num completedUploads,
     required int totalUploads,
   }) {
     final progress = overallProgress(taskSnapshot, completedUploads: completedUploads, totalUploads: totalUploads);
@@ -436,17 +474,6 @@ abstract class _BaseImageUpload<T, K extends Object> {
     _handedOver = const [];
   }
 
-  //* The listeners settle the batch on failure instead of throwing, so the
-  //* caller's await would return normally and a failed save look saved. Cancel
-  //* stays silent: the user chose it.
-  void throwIfFailed() {
-    final saveError = _saveError;
-    if (!_isDisposed && saveError != null) Error.throwWithStackTrace(saveError.$1, saveError.$2);
-    if (!_isDisposed && _uploadState.value is UploadTaskStateError) {
-      throw StateError('Image upload failed');
-    }
-  }
-
   void addSubscription(StreamSubscription<UploadSnapshot> subscription) {
     _subscriptions.add(subscription);
   }
@@ -467,7 +494,7 @@ abstract class _BaseImageUpload<T, K extends Object> {
 
     //* Sweep the orphans, exactly as a user-initiated cancel does: a blob no
     //* document refers to is unreachable and billed forever.
-    _cancelAndDeleteOrphans();
+    _records.toList().forEach(_discard);
 
     if (error is ImageRejectedException) {
       _uploadState.value = UploadTaskStateRejected(error.reason);
@@ -501,37 +528,19 @@ abstract class _BaseImageUpload<T, K extends Object> {
       return;
     }
 
-    _cancelAndDeleteOrphans();
+    _records.toList().forEach(_discard);
 
     cleanup();
     setCanceled();
   }
 
-  /// Stops in-flight uploads for this batch and deletes any blob that already
-  /// landed, so a batch that does not become a Firestore document leaves
-  /// nothing behind in storage.
-  void _cancelAndDeleteOrphans() {
-    final orphanRecords = List<_UploadRecord>.from(_records);
-
-    for (final record in orphanRecords) {
-      record.task.cancel();
-      record.thumbTask?.cancel();
-    }
-
-    for (final record in orphanRecords) {
-      if (record.uploaded == null) continue;
-      //* Fire-and-forget: the callers run from sync UI paths, so the delete
-      //* just needs to dispatch. A missing blob is not an error.
-      unawaited(_deleteBlobs(record.uploaded!));
-    }
-  }
-
-  Future<void> _deleteBlobs(UploadedImage image) async {
-    if (image.fullPath.isNotEmpty) await _deps.transport.delete(image.fullPath);
-    if (image.thumbnailFullPath.isNotEmpty) await _deps.transport.delete(image.thumbnailFullPath);
+  void _reportFailure(String source, Object error, StackTrace stack) {
+    if (error is ImageRejectedException) return;
+    _deps.onError('$source: the upload or the save after it failed', error, stack);
   }
 
   void cleanup() {
+    _cancelStallWatchdog();
     for (final subscription in _subscriptions) {
       subscription.cancel();
     }
@@ -547,7 +556,8 @@ abstract class _BaseImageUpload<T, K extends Object> {
     if (_isDisposed) return;
     _stops++;
 
-    _cancelStallWatchdog();
+    //* Nobody can save these any more.
+    _records.toList().forEach(_discard);
     cleanup();
     setReady();
     _isDisposed = true;
@@ -591,20 +601,21 @@ class SingleImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
     }
 
     cancelUpload();
+    final run = _run = Object();
 
     try {
       final record = await _createUploadRecord(currentImageFile, type);
       if (record == null) return;
 
-      final completer = _beginBatch();
-      void completeIfPending() => _settleBatch();
+      final completer = _batch = Completer<void>();
+      void finish([Object? error, StackTrace? stack]) {
+        if (completer.isCompleted) return;
+        error == null ? completer.complete() : completer.completeError(error, stack);
+      }
 
       final subscription = record.task.snapshots.listen(
         (taskSnapshot) async {
-          if (isDisposed) {
-            completeIfPending();
-            return;
-          }
+          if (isDisposed) return finish();
 
           switch (taskSnapshot.phase) {
             case UploadPhase.running:
@@ -616,52 +627,33 @@ class SingleImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
                 break;
               }
               applyProgressFromSnapshot(taskSnapshot, completedUploads: 0, totalUploads: 1);
-              break;
             case UploadPhase.success:
               try {
-                final uploaded = await _uploadedFromRecord(record);
-                record.uploaded = uploaded;
-                if (!await _passCheck([record])) break;
-                setComplete();
-                await onComplete(_toImage(uploaded));
-                completeAndCleanup();
+                final uploaded = record.uploaded = await _uploadedFromRecord(record);
+                if (await _passCheck([record])) await _handOver(run, [record], () => onComplete(_toImage(uploaded)));
+                finish();
               } catch (error, stack) {
-                _saveError = (error, stack);
-                if (error is! ImageRejectedException) {
-                  _deps.onError('SingleImageUpload: onComplete failed', error, stack);
-                }
-                failAndCleanup(error);
-              } finally {
-                completeIfPending();
+                _reportFailure('SingleImageUpload', error, stack);
+                finish(error, stack);
               }
-              break;
             case UploadPhase.canceled:
               cancelAndCleanup();
-              completeIfPending();
-              break;
+              finish();
             case UploadPhase.error:
-              failAndCleanup();
-              completeIfPending();
-              break;
+              finish(StateError('Image upload failed'), StackTrace.current);
           }
         },
         onError: (Object error, StackTrace stack) {
           //* Log the actual error rather than swallowing it.
-          _deps.onError(
-            'SingleImageUpload: stream error for ${record.fullPath}',
-            error,
-            stack,
-          );
-          failAndCleanup();
-          completeIfPending();
+          _deps.onError('SingleImageUpload: stream error for ${record.fullPath}', error, stack);
+          finish(StateError('Image upload failed'), stack);
         },
       );
 
       addSubscription(subscription);
       await completer.future;
-      throwIfFailed();
     } catch (error) {
-      failAndCleanup(error);
+      if (identical(run, _run)) failAndCleanup(error);
       rethrow;
     }
   }
@@ -682,8 +674,11 @@ class MultiImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
   //* they spend picking metadata instead of all starting on submit. Keyed by
   //* XFile.path. The submit-time [startUploadTask]
   //* shares the same record/cancel bookkeeping.
-  final Map<String, Future<UploadedImage?>> _eagerUploads = {};
+  final Map<String, Future<_UploadRecord?>> _eagerUploads = {};
   final Map<String, _UploadRecord> _eagerRecords = {};
+
+  //* The submit in progress, and the stop count it started under.
+  (int, Future<void>)? _submitting;
   final Map<String, UndecodableImageException> _unreadable = {};
 
   MultiImageUpload({
@@ -719,26 +714,30 @@ class MultiImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
     _eagerUploads[newValue.path] = _startEagerUpload(XFile(newValue.path), type);
   }
 
-  Future<UploadedImage?> _startEagerUpload(XFile file, K type) async {
+  Future<_UploadRecord?> _startEagerUpload(XFile file, K type) async {
+    _UploadRecord? record;
     try {
-      final record = await _createUploadRecord(file, type);
+      record = await _createUploadRecord(file, type);
       if (record == null) return null;
       _eagerRecords[file.path] = record;
 
       final taskSnapshot = await record.task.done;
       if (taskSnapshot.phase != UploadPhase.success) {
+        _discard(record);
         return null;
       }
 
-      final uploaded = await _uploadedFromRecord(record);
-      record.uploaded = uploaded;
-      return uploaded;
+      record.uploaded = await _uploadedFromRecord(record);
+      return record;
     } on UndecodableImageException catch (error) {
       _unreadable[file.path] = error;
       return null;
     } catch (error, stack) {
+      //* Removed or cancelled: what the user asked for, not a failure.
+      if (record?.discarded ?? false) return null;
+      if (record != null) _discard(record);
       //* Non-fatal: submit retries the upload synchronously (see
-      //* [startUploadTaskFromEager]); canceled tasks also land here.
+      //* [startUploadTaskFromEager]).
       _deps.onError('MultiImageUpload: eager upload failed for ${file.path}', error, stack);
       return null;
     }
@@ -747,80 +746,73 @@ class MultiImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
   void _discardEagerUpload(String path) {
     final future = _eagerUploads.remove(path);
     final record = _eagerRecords.remove(path);
+    if (record != null) _discard(record);
 
-    if (record != null) {
-      record.task.cancel();
-      record.thumbTask?.cancel();
-      _records.remove(record);
-    }
-
-    //* Delete the blob if the upload already finished (or still finishes
-    //* despite the cancel).
+    //* Removed while its metadata was still being stripped: the record comes
+    //* later.
     if (future != null) {
-      unawaited(future.then((image) async {
-        if (image != null) await _deleteBlobs(image);
+      unawaited(future.then((late) {
+        if (late != null) _discard(late);
       }));
     }
   }
 
   /// Submit path for eagerly-uploaded images: awaits the in-flight uploads
   /// (usually already finished), retries any that failed, and hands the
-  /// results to [onComplete] in picker order.
+  /// results to [onComplete] in picker order. A second call while one is
+  /// running waits for that one and saves nothing itself.
   Future<void> startUploadTaskFromEager(
     K type, {
     required Future<void> Function(List<T>) onComplete,
   }) async {
     throwIfDisposed('MultiImageUpload');
 
+    final running = _submitting;
+    if (running != null && running.$1 == _stops) return running.$2;
+
+    final submit = _submitEager(type, onComplete);
+    _submitting = (_stops, submit);
+    try {
+      await submit;
+    } finally {
+      if (identical(_submitting?.$2, submit)) _submitting = null;
+    }
+  }
+
+  Future<void> _submitEager(K type, Future<void> Function(List<T>) onComplete) async {
     final data = imageFiles.value;
     if (data.isEmpty) {
       return;
     }
 
     setRunning(0);
-    _handedOver = const [];
+    final run = _run = Object();
     final stops = _stops;
 
     try {
-      final results = <UploadedImage>[];
+      final records = <_UploadRecord>[];
       for (final file in data) {
-        var image = await (_eagerUploads[file.path] ?? Future<UploadedImage?>.value());
+        var record = await (_eagerUploads[file.path] ?? Future<_UploadRecord?>.value());
         if (stops != _stops) return;
         //* Never started (added through the non-eager path) or failed: one
         //* synchronous retry before giving up.
-        image ??= await _startEagerUpload(file, type);
+        record ??= await _startEagerUpload(file, type);
         if (stops != _stops) return;
-        if (image == null) {
+        if (record == null) {
           final unreadable = _unreadable[file.path];
           if (unreadable != null) throw unreadable;
           throw Exception('Image upload failed for ${file.path}');
         }
-        results.add(image);
+        records.add(record);
       }
 
-      final records = [for (final file in data) ?_eagerRecords[file.path]];
       if (!await _passCheck(records)) return;
 
-      setComplete();
-
-      //* The blobs are now owned by the document the caller is about to
-      //* write. Clear the bookkeeping BEFORE onComplete so a reset() →
-      //* cancelUpload() inside the callback can't delete the saved images.
-      _records.clear();
       _eagerUploads.clear();
       _eagerRecords.clear();
-      _handedOver = results;
-
-      await onComplete(results.map(_toImage).toList());
-      _handedOver = const [];
-      completeAndCleanup();
+      await _handOver(run, records, () => onComplete([for (final record in records) _toImage(record.uploaded!)]));
     } catch (error) {
-      //* onComplete threw before [keepUploaded]: no document owns them.
-      for (final image in _handedOver) {
-        unawaited(_deleteBlobs(image));
-      }
-      _handedOver = const [];
-      failAndCleanup(error);
+      if (identical(run, _run)) failAndCleanup(error);
       rethrow;
     }
   }
@@ -852,12 +844,12 @@ class MultiImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
 
   /// Starts uploading all selected images and invokes [onComplete] with their
   /// stored metadata. Output order matches the input picker order regardless
-  /// of upload-finish order (`images[0]` drives comparison left/right and
-  /// inbox thumbnails — non-determinism here is observably wrong).
+  /// of upload-finish order.
   Future<void> startUploadTask(K type, {required Future<void> Function(List<T>) onComplete}) async {
     throwIfDisposed('MultiImageUpload');
 
     cancelUpload();
+    final run = _run = Object();
 
     final data = imageFiles.value;
     if (data.isEmpty) {
@@ -866,10 +858,11 @@ class MultiImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
 
     try {
       setRunning(0);
-      final results = List<UploadedImage?>.filled(data.length, null);
-      final completedIndexes = <int>{};
-      final completer = _beginBatch();
-      void completeIfPending() => _settleBatch();
+      final completer = _batch = Completer<void>();
+      void finish([Object? error, StackTrace? stack]) {
+        if (completer.isCompleted) return;
+        error == null ? completer.complete() : completer.completeError(error, stack);
+      }
 
       //* Prep (EXIF scrub) + upload start for all images CONCURRENTLY — the
       //* previous per-index await fully scrubbed image 1 before even starting
@@ -879,16 +872,10 @@ class MultiImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
       if (stops != _stops) return;
       final records = created.nonNulls.toList();
 
-      for (int index = 0; index < records.length; index++) {
-        final record = records[index];
-        final pickIndex = index;
-
+      for (final record in records) {
         final subscription = record.task.snapshots.listen(
           (taskSnapshot) async {
-            if (isDisposed) {
-              completeIfPending();
-              return;
-            }
+            if (isDisposed) return finish();
 
             switch (taskSnapshot.phase) {
               case UploadPhase.running:
@@ -902,59 +889,39 @@ class MultiImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
                 if (taskSnapshot.totalBytes == 0) {
                   break;
                 }
+                record.fraction = snapshotProgress(taskSnapshot);
                 applyProgressFromSnapshot(
                   taskSnapshot,
-                  completedUploads: completedIndexes.length,
-                  totalUploads: data.length,
+                  completedUploads: [for (final other in records) if (other != record) other.fraction].fold(0.0, (a, b) => a + b),
+                  totalUploads: records.length,
                 );
-                break;
               case UploadPhase.success:
-                //* Dedupe late `success` events: Firestore Storage can re-fire
+                //* Dedupe late `success` events: Firebase Storage can re-fire
                 //* a final state once already-canceled tasks settle.
-                if (completedIndexes.contains(pickIndex)) {
-                  return;
-                }
+                if (record.uploaded != null) return;
+                record.fraction = 1;
                 try {
                   final uploaded = await _uploadedFromRecord(record);
-                  results[pickIndex] = uploaded;
+                  if (record.uploaded != null) return;
                   record.uploaded = uploaded;
-                  completedIndexes.add(pickIndex);
-
-                  if (completedIndexes.length == data.length) {
-                    final ordered = results.whereType<UploadedImage>().map(_toImage).toList(growable: false);
-                    if (!await _passCheck(records)) return;
-                    setComplete();
-                    await onComplete(ordered);
-                    completeAndCleanup();
-                    completeIfPending();
-                  }
+                  final images = [for (final other in records) ?other.uploaded];
+                  if (images.length < records.length) return;
+                  if (await _passCheck(records)) await _handOver(run, records, () => onComplete(images.map(_toImage).toList()));
+                  finish();
                 } catch (error, stack) {
-                  _saveError = (error, stack);
-                  if (error is! ImageRejectedException) {
-                    _deps.onError('MultiImageUpload: onComplete failed', error, stack);
-                  }
-                  failAndCleanup(error);
-                  completeIfPending();
+                  _reportFailure('MultiImageUpload', error, stack);
+                  finish(error, stack);
                 }
-                break;
               case UploadPhase.canceled:
                 cancelAndCleanup();
-                completeIfPending();
-                break;
+                finish();
               case UploadPhase.error:
-                failAndCleanup();
-                completeIfPending();
-                break;
+                finish(StateError('Image upload failed'), StackTrace.current);
             }
           },
           onError: (Object error, StackTrace stack) {
-            _deps.onError(
-              'MultiImageUpload: stream error for ${record.fullPath}',
-              error,
-              stack,
-            );
-            failAndCleanup();
-            completeIfPending();
+            _deps.onError('MultiImageUpload: stream error for ${record.fullPath}', error, stack);
+            finish(StateError('Image upload failed'), stack);
           },
         );
 
@@ -962,9 +929,8 @@ class MultiImageUpload<T, K extends Object> extends _BaseImageUpload<T, K> {
       }
 
       await completer.future;
-      throwIfFailed();
     } catch (error) {
-      failAndCleanup(error);
+      if (identical(run, _run)) failAndCleanup(error);
       rethrow;
     }
   }

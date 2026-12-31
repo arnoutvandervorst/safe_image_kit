@@ -1,6 +1,6 @@
 name: safe_image_kit
 description: Photo upload for a Flutter + Firebase app - metadata removed, progress, several at once, and a wait for the backend's safety check. The backend half is the npm package in functions/.
-version: 0.1.0
+version: 0.1.1
 publish_to: none
 
 environment:

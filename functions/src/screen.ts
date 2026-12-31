@@ -24,15 +24,16 @@ export type ScreenOptions = {
 };
 
 const kInvalidArgument = 3;
+const kNotRefused = ["VERY_UNLIKELY", "UNLIKELY", "POSSIBLE", "LIKELY"];
 
 /// Only a very likely adult or violent image is refused; "racy" would hit
-/// swimwear and shirtless sports photos. No answer, or UNKNOWN, throws: that is a failed
-/// check, not a clean image. Pure.
+/// swimwear and shirtless sports photos. No answer, UNKNOWN or a word we do not
+/// know throws: that is a failed check, not a clean image. Pure.
 export function verdictOf(annotation: SafeSearch | undefined): "ADULT" | "VIOLENCE" | null {
   const { adult, violence } = annotation ?? {};
   if (adult === "VERY_LIKELY") return "ADULT";
   if (violence === "VERY_LIKELY") return "VIOLENCE";
-  if ([adult, violence].some((likelihood) => !likelihood || likelihood === "UNKNOWN")) {
+  if (![adult, violence].every((likelihood) => kNotRefused.includes(likelihood ?? ""))) {
     throw new Error("SafeSearch gave no verdict");
   }
   return null;

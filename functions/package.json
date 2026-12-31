@@ -1,19 +1,31 @@
 {
   "name": "safe-image-kit",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Checks an uploaded photo with Cloud Vision SafeSearch and counts refusals. The Flutter half is the package in the repository root.",
+  "repository": { "type": "git", "url": "git+https://github.com/arnoutvandervorst/safe_image_kit.git", "directory": "functions" },
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
-  "exports": { ".": { "types": "./lib/index.d.ts", "default": "./lib/index.js" } },
-  "files": ["lib"],
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    }
+  },
+  "files": [
+    "lib"
+  ],
   "scripts": {
     "build": "rm -rf lib && tsc",
     "test": "vitest run",
     "release-file": "npm run build && npm test && npm pack"
   },
-  "engines": { "node": ">=22" },
-  "peerDependencies": { "firebase-admin": ">=13" },
+  "engines": {
+    "node": ">=22"
+  },
+  "peerDependencies": {
+    "firebase-admin": ">=13"
+  },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "firebase-admin": "^14.3.0",

@@ -61,7 +61,7 @@ String averageColorHex(img.Image image) {
 List<Uint8List>? _scrubToJpegBytes(Uint8List bytes) => scrubToJpegBytes(bytes);
 
 List<Uint8List>? scrubToJpegBytes(Uint8List bytes) {
-  final img.Image? decoded;
+  img.Image? decoded;
   try {
     decoded = img.decodeImage(bytes);
   } catch (_) {
@@ -72,8 +72,10 @@ List<Uint8List>? scrubToJpegBytes(Uint8List bytes) {
     return null;
   }
 
-  //* THE scrub: orientation is already applied to the pixels by the decoder,
-  //* so nothing in the EXIF block is needed for a correct display.
+  //* The JPEG decoder turns the pixels upright itself, the others do not.
+  decoded = img.bakeOrientation(decoded);
+
+  //* THE scrub: with the pixels upright nothing in the EXIF block is needed.
   decoded.exif = img.ExifData();
 
   final full = img.encodeJpg(decoded, quality: 85);

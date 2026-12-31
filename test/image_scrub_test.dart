@@ -48,6 +48,14 @@ void main() {
       expect(hasAnyExif(thumb), isFalse);
     });
 
+    test('a turned photo is saved upright, also when it is no JPEG', () {
+      final turned = img.Image(width: 20, height: 10)..exif.imageIfd.orientation = 6;
+      for (final bytes in [img.encodeJpg(turned), img.encodePng(turned)]) {
+        final full = img.decodeJpg(scrubToJpegBytes(bytes)![0])!;
+        expect((full.width, full.height), (10, 20));
+      }
+    });
+
     test('output is JPEG, also for a PNG input', () {
       final png = img.encodePng(img.Image(width: 10, height: 10)..clear(img.ColorRgb8(0, 0, 255)));
       final out = scrubToJpegBytes(png)!;

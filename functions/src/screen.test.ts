@@ -31,6 +31,13 @@ describe("verdictOf", () => {
   });
 });
 
+test("an answer in words we do not know is a failure, never a pass", () => {
+  for (const odd of ["very_likely", "VERY_LIKELY ", 5 as unknown as string]) {
+    expect(() => verdictOf({ adult: odd, violence: "UNLIKELY" })).toThrow();
+    expect(() => verdictOf({ adult: "UNLIKELY", violence: odd })).toThrow();
+  }
+});
+
 describe("screenImage", () => {
   test("clean and refused", async () => {
     const ok = answers(clean);

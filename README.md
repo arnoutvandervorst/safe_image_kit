@@ -12,13 +12,13 @@ The kit has no texts, no collections and no user model. What a refusal means is 
 ```yaml
 dependencies:
   safe_image_kit:
-    git: { url: https://github.com/arnoutvandervorst/safe_image_kit.git, ref: v0.1.0 }
+    git: { url: https://github.com/arnoutvandervorst/safe_image_kit.git, ref: v0.1.1 }
 ```
 
 npm cannot install a folder of a git repository, so each release carries the packed backend:
 
 ```json
-"safe-image-kit": "https://github.com/arnoutvandervorst/safe_image_kit/releases/download/v0.1.0/safe-image-kit-0.1.0.tgz"
+"safe-image-kit": "https://github.com/arnoutvandervorst/safe_image_kit/releases/download/v0.1.1/safe-image-kit-0.1.1.tgz"
 ```
 
 Cropping on Android needs this activity in the app's `AndroidManifest.xml`; without it the crop screen crashes the app:
@@ -61,7 +61,7 @@ try {
 
 `upload.uploadTaskState` is a signal: ready, running, paused, stalled, checking, complete, canceled, rejected, error.
 
-When the user leaves without saving, call `cancelUpload()` before `dispose()`: only a cancel deletes files that were already uploaded.
+`cancelUpload()` and `dispose()` both stop what is running and delete what was uploaded but not saved. Once `onComplete` has started, the files belong to the app's document: a cancel or close then deletes nothing. When `onComplete` throws they are deleted, unless it called `keepUploaded()`.
 
 Photos go to `images/{type}/{uid}/{name}` (change with `ImageUploadConfig.path`), with a small copy at `…_thumb`. A photo that cannot be decoded is refused, because its location could not be removed; `UndecodableImage.uploadOriginal` uploads it anyway.
 
@@ -72,7 +72,7 @@ Photos go to `images/{type}/{uid}/{name}` (change with `ImageUploadConfig.path`)
 ```ts
 export const onPhotoUploaded = onObjectFinalized(async ({ data }) => {
   const path = parseImagePath(data.name);
-  if (!path || data.name.endsWith("_thumb")) return;
+  if (!path) return;
   const result = await screenImage(`gs://${data.bucket}/${data.name}`, { project });
   // store the result for the client to watch; delete the file when REJECTED
 });
@@ -84,9 +84,21 @@ Things the app must take care of:
 - **Clients may read their own verdicts, never write them.**
 - **Check the url too.** When a document holds both a path and a url, use `urlMatchesPath`, or one image gets checked and another shown.
 - `screenImage` throws when the check itself failed. Let the function retry, or mark the photo for review. Never treat it as clean.
-- The example skips every name ending in `_thumb`, so a modified client can store an unchecked image under such a name. Refuse documents whose main photo has a path ending in `_thumb`. To cover the small copy too, check it as well; that doubles the Vision cost.
+- **Check the small copies too**, as the example does: lists show those, and a modified client can upload something else as `…_thumb`. That is a second Vision unit per photo; `ImageUploadConfig(thumbnail: false)` saves it. The app waits for the verdict on the main photo only.
 
 Only `VERY_LIKELY` adult or violent images are refused. `racy` is ignored: it hits swimwear and sports photos. Cost: one Vision unit per attempt; the Functions emulator calls nothing. Vision runs in the EU unless `location: "us"`.
+
+Storage rules for the default path. Without the delete rule the clean-up after a cancel or refusal fails silently:
+
+```
+match /images/{type}/{uid}/{name} {
+  allow get: if request.auth != null;
+  allow create: if request.auth.uid == uid && resource == null
+    && request.resource.size < 10 * 1024 * 1024
+    && request.resource.contentType.matches('image/.*');
+  allow delete: if request.auth.uid == uid;
+}
+```
 
 ## What happens after a refusal
 
@@ -97,8 +109,9 @@ Three common choices, and they combine:
 3. **Act after a number of refusals:**
 
    ```ts
-   const { kept, reached } = countStrikes(history, new Date(), { windowDays: 30, limit: 3 });
-   // store `kept`; when `reached`, report the uploader. True once, at the third refusal.
+   const { kept, reached } = countStrikes(history, now, { windowDays: 30, limit: 3 }, lastReached);
+   // store `kept`; when `reached`, report the uploader and store `now` as `lastReached`.
+   // With `lastReached` it is true at most once per 30 days.
    ```
 
    Do this in a transaction, and only once per file generation: storage events can arrive twice.

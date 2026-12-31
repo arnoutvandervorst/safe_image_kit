@@ -344,7 +344,7 @@ void main() {
       await settle();
 
       await state.startUploadTaskFromEager(ImageType.photo, onComplete: (_) async {
-        //* SnapCreateState.reset() → cancelUpload() runs here in production.
+        //* An app that resets its form here calls cancelUpload().
         state.cancelUpload();
       });
       await settle();
